@@ -1,0 +1,12 @@
+# Linux, systemd user unit. Replace {{REPO_DIR}} with an absolute path, then:
+#   cp reflection-cron.service reflection-cron.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now reflection-cron.timer
+[Unit]
+Description=Background job reflection-cron
+
+[Service]
+Type=oneshot
+# user units have a short PATH: claude, node and tmux must be in it
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+ExecStart={{REPO_DIR}}/memory/reflection-cron.sh

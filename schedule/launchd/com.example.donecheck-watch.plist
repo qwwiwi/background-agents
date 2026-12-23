@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- macOS. Replace {{REPO_DIR}} and {{HOME}} with absolute paths, then:
+     cp com.example.donecheck-watch.plist ~/Library/LaunchAgents/
+     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.donecheck-watch.plist -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.donecheck-watch</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{{REPO_DIR}}/wake/event-wake.sh</string>
+    <string>donecheck</string>
+    <string>{{REPO_DIR}}/watchers/donecheck-watch.sh</string>
+    <string>{{REPO_DIR}}/wake/prompts/donecheck-watch.txt</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>{{HOME}}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>3600</integer>
+  <key>StandardOutPath</key>
+  <string>{{HOME}}/Library/Logs/donecheck-watch.log</string>
+  <key>StandardErrorPath</key>
+  <string>{{HOME}}/Library/Logs/donecheck-watch.log</string>
+</dict>
+</plist>

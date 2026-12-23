@@ -1,0 +1,12 @@
+# Linux, systemd user unit. Replace {{REPO_DIR}} with an absolute path, then:
+#   cp donecheck-watch.service donecheck-watch.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now donecheck-watch.timer
+[Unit]
+Description=Background job donecheck-watch
+
+[Service]
+Type=oneshot
+# user units have a short PATH: claude, node and tmux must be in it
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+ExecStart={{REPO_DIR}}/wake/event-wake.sh donecheck {{REPO_DIR}}/watchers/donecheck-watch.sh {{REPO_DIR}}/wake/prompts/donecheck-watch.txt

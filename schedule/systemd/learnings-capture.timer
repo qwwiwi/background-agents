@@ -1,0 +1,9 @@
+[Unit]
+Description=Schedule of learnings-capture
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=360min
+
+[Install]
+WantedBy=timers.target

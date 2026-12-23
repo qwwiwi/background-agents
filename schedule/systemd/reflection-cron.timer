@@ -1,0 +1,9 @@
+[Unit]
+Description=Schedule of reflection-cron
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=240min
+
+[Install]
+WantedBy=timers.target

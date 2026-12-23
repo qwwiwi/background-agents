@@ -1,0 +1,16 @@
+{
+  "chats": [{"id": "1000000001", "title": "Example course chat"}],
+  "owner_ids": [111111111],
+  "supplement_sender_ids": [111111111],
+  "transcriber_ids": [222222222],
+  "team_ids": [111111111, 222222222, 333333333],
+  "team_names": [],
+  "opt_out_markers": ["без схемы"],
+  "min_text_chars": 200,
+  "min_voice_s": 20,
+  "min_age_min": 3,
+  "max_age_min": 180,
+  "max_cases_per_wake": 3,
+  "photo_lookback_min": 15,
+  "quiet_hours": [1, 8]
+}

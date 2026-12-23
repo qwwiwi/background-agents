@@ -1,0 +1,12 @@
+# Linux, systemd user unit. Replace {{REPO_DIR}} with an absolute path, then:
+#   cp memory-rotate.service memory-rotate.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now memory-rotate.timer
+[Unit]
+Description=Background job memory-rotate
+
+[Service]
+Type=oneshot
+# user units have a short PATH: claude, node and tmux must be in it
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+ExecStart={{REPO_DIR}}/memory/memory-rotate.sh
