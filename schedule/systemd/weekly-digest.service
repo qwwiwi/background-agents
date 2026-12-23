@@ -1,0 +1,12 @@
+# Linux, systemd user unit. Replace {{REPO_DIR}} with an absolute path, then:
+#   cp weekly-digest.service weekly-digest.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now weekly-digest.timer
+[Unit]
+Description=Background job weekly-digest
+
+[Service]
+Type=oneshot
+# user units have a short PATH: claude, node and tmux must be in it
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+ExecStart={{REPO_DIR}}/reports/weekly-digest.sh

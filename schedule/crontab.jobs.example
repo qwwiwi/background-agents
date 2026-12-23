@@ -1,0 +1,16 @@
+# Add with "crontab -e". Replace {{REPO_DIR}} with an absolute path. Take only the lines you need.
+# cron has a short PATH, the next line extends it (needed for tmux, node and claude). Use your home.
+PATH={{HOME}}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+*/15 * * * * {{REPO_DIR}}/wake/event-wake.sh resources {{REPO_DIR}}/watchers/resource-gate.sh {{REPO_DIR}}/wake/prompts/resource-gate.txt >/dev/null 2>&1
+7 * * * * {{REPO_DIR}}/wake/event-wake.sh ops {{REPO_DIR}}/watchers/personal-ops-watch.sh {{REPO_DIR}}/wake/prompts/personal-ops-watch.txt >/dev/null 2>&1
+*/10 * * * * {{REPO_DIR}}/wake/event-wake.sh new-items {{REPO_DIR}}/watchers/new-items-watch.sh {{REPO_DIR}}/wake/prompts/new-items-watch.txt >/dev/null 2>&1
+7 * * * * {{REPO_DIR}}/wake/event-wake.sh donecheck {{REPO_DIR}}/watchers/donecheck-watch.sh {{REPO_DIR}}/wake/prompts/donecheck-watch.txt >/dev/null 2>&1
+*/5 * * * * {{REPO_DIR}}/wake/event-wake.sh answer-assist {{REPO_DIR}}/watchers/answer-assist-gate.sh {{REPO_DIR}}/wake/prompts/answer-assist.txt >/dev/null 2>&1
+30 4 * * * {{REPO_DIR}}/memory/rotate-warm.sh >/dev/null 2>&1
+0 5 * * * {{REPO_DIR}}/memory/trim-hot.sh >/dev/null 2>&1
+0 6 * * * {{REPO_DIR}}/memory/compress-warm.sh >/dev/null 2>&1
+0 21 * * * {{REPO_DIR}}/memory/memory-rotate.sh >/dev/null 2>&1
+7 */4 * * * {{REPO_DIR}}/memory/reflection-cron.sh >/dev/null 2>&1
+7 */6 * * * {{REPO_DIR}}/learning/capture/learnings-capture-cron.sh >/dev/null 2>&1
+0 5 * * 0 {{REPO_DIR}}/learning/learnings-promote.sh >/dev/null 2>&1
+0 6 * * 0 {{REPO_DIR}}/reports/weekly-digest.sh >/dev/null 2>&1

@@ -1,0 +1,9 @@
+[Unit]
+Description=Schedule of donecheck-watch
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=60min
+
+[Install]
+WantedBy=timers.target

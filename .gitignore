@@ -1,3 +1,5 @@
 config.env
 *.key
 __pycache__/
+answer-assist-chats.json
+*.token
