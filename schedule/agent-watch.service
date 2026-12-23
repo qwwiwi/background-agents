@@ -1,0 +1,10 @@
+# Linux, systemd user unit. Replace {{REPO_DIR}} with an absolute path, then:
+#   cp agent-watch.service agent-watch.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now agent-watch.timer
+[Unit]
+Description=Wake the agent when the resource gate finds work
+
+[Service]
+Type=oneshot
+ExecStart={{REPO_DIR}}/wake/event-wake.sh resources {{REPO_DIR}}/examples/01-resource-gate/resource-gate.sh {{REPO_DIR}}/examples/01-resource-gate/prompt.txt

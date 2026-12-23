@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- macOS. Replace {{REPO_DIR}} and {{HOME}} with absolute paths, then:
+     cp com.example.agent-watch.plist ~/Library/LaunchAgents/
+     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.agent-watch.plist -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.agent-watch</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{{REPO_DIR}}/wake/event-wake.sh</string>
+    <string>resources</string>
+    <string>{{REPO_DIR}}/examples/01-resource-gate/resource-gate.sh</string>
+    <string>{{REPO_DIR}}/examples/01-resource-gate/prompt.txt</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>600</integer>
+  <key>StandardOutPath</key>
+  <string>{{HOME}}/Library/Logs/agent-watch.log</string>
+  <key>StandardErrorPath</key>
+  <string>{{HOME}}/Library/Logs/agent-watch.log</string>
+</dict>
+</plist>

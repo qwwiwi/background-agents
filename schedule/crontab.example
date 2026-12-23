@@ -1,0 +1,4 @@
+# Add with "crontab -e". Replace {{REPO_DIR}} with an absolute path.
+# cron has a short PATH, the next line extends it (needed for tmux and sysctl).
+PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+*/10 * * * * {{REPO_DIR}}/wake/event-wake.sh resources {{REPO_DIR}}/examples/01-resource-gate/resource-gate.sh {{REPO_DIR}}/examples/01-resource-gate/prompt.txt >/dev/null 2>&1
