@@ -5,8 +5,8 @@
 # wake/prompts/personal-ops-watch.txt. Needs python 3.9+ with time zone data.
 #
 # Pipeline (one run):
-#   1. fetch client chats, the calendar for the next 48h and the owner's DMs with people named in
-#      calendar events (each source is your own command, see the contract below);
+#   1. fetch client chats, the calendar for the next 14 days and the owner's DMs with people named
+#      in calendar events of the next 48h (each source is your own command, see the contract below);
 #   2. build a compact digest (secret-looking strings removed);
 #   3. change gate: digest sha256 unchanged and last LLM run < 6h ago -> no LLM call;
 #   4. otherwise ask an LLM judge (OpenRouter) for slipping calls/answers/promises as JSON;
@@ -217,12 +217,16 @@ def fetch_chat(chat_id: str, n: int) -> str:
     return run_cmd([source_cmd("OPS_WATCH_CHATS_CMD"), "read", chat_id, str(n)], 30)
 
 
+# With a 48h window, calls agreed for next week look "missing in the calendar".
+CALENDAR_DAYS = 14
+
+
 def fetch_calendar(now: datetime) -> str:
     fx = fixtures_dir()
     if fx:
         return (fx / "calendar.json").read_text()
     time_min = now.isoformat(timespec="seconds")
-    time_max = (now + timedelta(hours=48)).isoformat(timespec="seconds")
+    time_max = (now + timedelta(days=CALENDAR_DAYS)).isoformat(timespec="seconds")
     command = env("OPS_WATCH_CALENDAR_CMD")
     if command:
         return run_cmd([command, time_min, time_max], 60)
@@ -296,10 +300,10 @@ def _event_time(node: dict) -> tuple[datetime, bool]:
 
 
 def parse_calendar(raw: str, now: datetime) -> list[Event]:
-    """Events overlapping [now, now+48h] in OPS_WATCH_TZ."""
+    """Events overlapping [now, now+CALENDAR_DAYS] in OPS_WATCH_TZ."""
     data = json.loads(raw)
     items = data.get("items", []) if isinstance(data, dict) else []
-    horizon = now + timedelta(hours=48)
+    horizon = now + timedelta(days=CALENDAR_DAYS)
     events = []
     for it in items:
         if not isinstance(it, dict) or it.get("status") == "cancelled":
@@ -374,7 +378,7 @@ def collect(now: datetime, n_msgs: int) -> Sources:
     tried_people = 0
     for ev in src.events:
         people = ev.usernames + ev.tg_ids
-        if not people:
+        if not people or ev.start > now + timedelta(hours=48):
             continue
         tried_people += 1
         for key in people:  # username first, tg id as fallback
@@ -392,7 +396,7 @@ def collect(now: datetime, n_msgs: int) -> Sources:
 
 
 def render_digest(src: Sources) -> str:
-    parts = [f"## Calendar (next 48h, {TZ_NAME})"]
+    parts = [f"## Calendar (next {CALENDAR_DAYS} days, {TZ_NAME})"]
     if not src.calendar_ok:
         parts.append("(calendar unavailable)")
     for ev in src.events:
@@ -444,7 +448,7 @@ REPLY_LANG = env("OPS_WATCH_LANG", "Russian")
 SYSTEM_PROMPT = f"""You are an operations watchdog for {OWNER}, who works with clients: calls, chats, promises.
 You get a data block with the owner's calendar, client chats and DMs. Find ONLY things that are slipping right now:
 1. call in the calendar within 24h, but the client never confirmed it or did not answer the confirmation question;
-2. call agreed in a chat (time named + client said yes/ok) but missing in the calendar, or the calendar time differs;
+2. call agreed in a chat (time named + client said yes/ok) but missing in the calendar, or the calendar time differs (a call later than the last day of the Calendar block is not "missing");
 3. conflicting times between chat/DM and calendar (also check events whose timeZone is not {TZ_NAME});
 4. client wrote a question or request and the team (the owner or "team" authors) has not answered for 30+ minutes (do not count {QUIET_FROM:02d}:00-{QUIET_TO:02d}:00 {TZ_NAME});
 5. promise by the owner or a team member with a date that has passed or is today and not yet kept ("I will get back on Friday", "will send it tomorrow");

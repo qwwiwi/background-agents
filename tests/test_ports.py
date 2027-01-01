@@ -190,6 +190,18 @@ esac
         self.assertIn("### DM client_a", digest)
         self.assertNotIn("Old", digest)
 
+    def test_calendar_covers_two_weeks_but_dms_only_for_the_next_48h(self) -> None:
+        events = {"items": [{"summary": f"Call @{user}", "start": {"dateTime": f"{day}T15:00:00+03:00"},
+                             "end": {"dateTime": f"{day}T16:00:00+03:00"}}
+                            for user, day in (("client_a", "2026-01-13"), ("client_b", "2026-01-17"))]}
+        calendar = self.script("calendar", 'echo "$2" > "$FAKE_DIR/calendar.to"\n'
+                               f"cat <<'EOF'\n{json.dumps(events)}\nEOF\n")
+        dm = self.script("dm", 'echo "$1" >> "$FAKE_DIR/dm.calls"\necho "11.01 20:00 | Anna | ок"\n')
+        self.ok(OPS, OPS_WATCH_CALENDAR_CMD=str(calendar), OPS_WATCH_DM_CMD=str(dm))
+        self.assertEqual((self.dir / "calendar.to").read_text().strip(), "2026-01-26T12:00:00+03:00")
+        self.assertIn("Call @client_b", (self.dir / "digest.txt").read_text())
+        self.assertEqual((self.dir / "dm.calls").read_text().split(), ["client_a"])
+
     def test_quiet_hours_and_dry_run_make_no_call(self) -> None:
         self.assertIn("quiet hours", self.ok(OPS, OPS_WATCH_NOW="2026-01-12T03:00:00+03:00"))
         out = self.ok(OPS, DRY_RUN="1", OPS_WATCH_FAKE_LLM="", OPENROUTER_MODEL="a/b",
