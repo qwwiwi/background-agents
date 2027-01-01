@@ -532,6 +532,17 @@ esac
         self.assertEqual(len(self.left()), 3)
 
 
+class ReadmeTest(unittest.TestCase):
+    def test_switched_off_jobs_are_marked_in_the_table(self) -> None:
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        for script in (ROTATE, REFLECT, DIGEST):
+            name = script.relative_to(ROOT).as_posix()
+            with self.subTest(script=name):
+                rows = [line for line in readme.splitlines() if line.startswith(f"| `{name}`")]
+                self.assertEqual(len(rows), 1)
+                self.assertIn("мы отключили", rows[0])
+
+
 class ScheduleTest(unittest.TestCase):
     def test_every_schedule_points_to_executable_files(self) -> None:
         plists = sorted((ROOT / "schedule/launchd").glob("*.plist"))
