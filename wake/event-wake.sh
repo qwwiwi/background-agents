@@ -13,9 +13,11 @@
 #   - lines "ITEM ...", "RED ...", "NEW ...", "MISSED ...", JSON lines and lines with
 #     "dedup_key" describe separate events and are part of the repeat signature, so a changed
 #     list of items is not muted as a repeat;
-#   - a non-zero exit without "WAKE:" is an error (logged, exit 1). From the second failed run
-#     in a row on, the agent gets an ALERT about the broken check, at most once a day; a
-#     successful run resets the count. "--commit" is never called for an ALERT;
+#   - a non-zero exit is a failed run (logged, exit 1), with or without "WAKE:"; a "WAKE:" report
+#     of a failed run is still delivered. From the second failed run in a row on, the agent gets an
+#     ALERT about the broken check, at most once a day; only exit code 0 resets the count. The ALERT
+#     holds the check name, exit code and count, never the output. "--commit" is never called for
+#     an ALERT alone;
 #   - "<check-script> --commit" is called only after a real injection, so the gate
 #     can mark events as delivered (a skipped wake is retried on the next run).
 #
@@ -123,53 +125,67 @@ RAW="$(python3 -I -c "$RUNNER" "$CHECK_TIMEOUT_S" "$CHECK" 2>&1)" || RC=$?
 OUT="$(printf '%s' "$RAW" | python3 -I -c "$SANITIZE")"
 WAKE_LINE="$(grep -m1 '^WAKE:' <<<"$OUT" || true)"
 NOW="$(date +%s)"
-ALERT=0
-FAIL_RC=0   # exit code once there is something to inject: 1 when it is about a broken check
+EVENTS=0    # the check reported something to deliver
+ALERT=0     # the check keeps failing and today's ALERT is not delivered yet
+FAIL_RC=0   # exit code of this run: 1 when the check failed
 
-if [ -z "$WAKE_LINE" ]; then
-  [ "$DRY" = "1" ] && printf '=== DRY_RUN %s: quiet (rc=%s) ===\n%s\n' "$NAME" "$RC" "$OUT"
-  if [ "$RC" -eq 0 ]; then
-    [ "$DRY" = "1" ] || rm -f "$FAILS"
-    log "quiet" "${OUT##*$'\n'}"
-    exit 0
-  fi
-  log "error-check" "rc=$RC ${OUT##*$'\n'}"
+# The failure count follows the exit code alone: a "WAKE:" line does not make a run successful.
+if [ "$RC" -eq 0 ]; then
+  [ "$DRY" = "1" ] || rm -f "$FAILS"
+else
+  FAIL_RC=1
+  log "error-check" "rc=$RC"   # the output may hold secrets: not logged
   COUNT="$(cat "$FAILS" 2>/dev/null || echo 0)"
   [[ "$COUNT" =~ ^[0-9]+$ ]] || COUNT=0
   COUNT=$((COUNT + 1))
   [ "$DRY" = "1" ] || echo "$COUNT" > "$FAILS"
   LAST_ALERT="$(cat "$ALERTED" 2>/dev/null || echo 0)"
   [[ "$LAST_ALERT" =~ ^[0-9]+$ ]] || LAST_ALERT=0
-  if [ "$COUNT" -lt "$ALERT_AFTER" ] || [ $((NOW - LAST_ALERT)) -lt "$ALERT_REPEAT_S" ]; then
-    exit 1
+  if [ "$COUNT" -ge "$ALERT_AFTER" ] && [ $((NOW - LAST_ALERT)) -ge "$ALERT_REPEAT_S" ]; then
+    ALERT=1
   fi
-  ALERT=1
-  FAIL_RC=1
-  WAKE_LINE="WAKE: ALERT gate $NAME is broken"
-  # the reason of a crash is at the end of its output
-  OUT="$WAKE_LINE
-failed runs in a row: $COUNT, last exit code: $RC
-last lines of the check:
-$(printf '%s' "$RAW" | tail -n 12 | python3 -I -c "$SANITIZE")"
+fi
+
+if [ -n "$WAKE_LINE" ]; then
+  EVENTS=1
 else
-  [ "$DRY" = "1" ] || rm -f "$FAILS"
+  [ "$DRY" = "1" ] && printf '=== DRY_RUN %s: quiet (rc=%s) ===\n%s\n' "$NAME" "$RC" "$OUT"
+  if [ "$RC" -eq 0 ]; then
+    log "quiet" "${OUT##*$'\n'}"
+    exit 0
+  fi
+  [ "$ALERT" = "1" ] || exit 1
 fi
 
 # --- 2. Repeat suppression -----------------------------------------------------
+# The signature covers the events only, so an ALERT added below does not unmute them.
 ITEMS="$(grep -E '^(ITEM|RED|NEW|MISSED) |^\{|"dedup_key"' <<<"$OUT" || true)"
 SIG="$(printf '%s\n%s' "$WAKE_LINE" "$ITEMS" | cksum | tr ' ' '-')"
 WINDOW=$((WAKE_REPEAT_MIN * 60))
-# an ALERT has its own daily limit above
+# an ALERT has its own daily limit above and takes the events with it
 if [ "$ALERT" = "0" ] && [ -f "$SENT" ]; then
   while read -r sent_at sent_sig; do
     if [ "$sent_sig" = "$SIG" ] && [ $((NOW - sent_at)) -lt "$WINDOW" ]; then
-      log "skip-repeat" "$WAKE_LINE"; exit 0
+      log "skip-repeat" "$WAKE_LINE"; exit "$FAIL_RC"
     fi
   done < "$SENT"
 fi
 
+if [ "$ALERT" = "1" ]; then
+  ALERT_REPORT="WAKE: ALERT gate $NAME is broken
+failed runs in a row: $COUNT, last exit code: $RC"
+  if [ "$EVENTS" = "1" ]; then
+    OUT="$OUT
+$ALERT_REPORT"
+  else
+    WAKE_LINE="WAKE: ALERT gate $NAME is broken"
+    OUT="$ALERT_REPORT"
+  fi
+fi
+
 remember() {
-  if [ "$ALERT" = "1" ]; then echo "$NOW" > "$ALERTED"; return 0; fi
+  if [ "$ALERT" = "1" ]; then echo "$NOW" > "$ALERTED"; fi
+  [ "$EVENTS" = "1" ] || return 0
   local tmp="$SENT.tmp"
   { [ -f "$SENT" ] && awk -v min="$((NOW - WINDOW))" '$1 > min' "$SENT"; echo "$NOW $SIG"; } > "$tmp"
   mv -f "$tmp" "$SENT"
@@ -178,12 +194,17 @@ remember() {
 # --- 3. Build the prompt -------------------------------------------------------
 # "{{REPO_DIR}}" in the task text becomes the repository path: the agent may work elsewhere.
 # Only the task file is substituted, never the report.
-if [ "$ALERT" = "1" ]; then
-  # the task of the check is about its events, not about a crash
-  TASK="[event-wake] Сторож «${NAME}» сломан: проверка несколько раз подряд завершилась ошибкой, и события он сейчас может пропускать. Найди причину по отчёту и логу $LOG, почини или сообщи владельцу."
-else
+TASK=""
+if [ "$EVENTS" = "1" ]; then
   TASK="$(cat "$PROMPT_FILE")"
   TASK="${TASK//\{\{REPO_DIR\}\}/$REPO_DIR}"
+fi
+# the task of the check is about its events, not about a crash
+if [ "$ALERT" = "1" ]; then
+  BROKEN="[event-wake] Сторож «${NAME}» сломан: проверка несколько раз подряд завершилась ошибкой, и события он сейчас может пропускать. Код выхода и число сбоев – в отчёте, лог – $LOG. Вывод проверки сюда не попадает: чтобы найти причину, запусти пробный запуск DRY_RUN=1 $REPO_DIR/wake/event-wake.sh $NAME $CHECK $PROMPT_FILE. Почини или сообщи владельцу."
+  TASK="${TASK:+$TASK
+
+}$BROKEN"
 fi
 PROMPT="$TASK
 
@@ -230,7 +251,7 @@ printf '%s' "$PROMPT" | "${TMUX_CMD[@]}" load-buffer -b "wake-$NAME" -
 sleep 1
 # A dialog may appear while the text is being pasted: look again before Enter.
 if dialog_open; then
-  remember
+  # nothing is remembered: an unsubmitted text is not delivered
   log "paste-not-submitted" "a dialog appeared, Enter not sent"; exit "$FAIL_RC"
 fi
 "${TMUX_CMD[@]}" send-keys -t "$TARGET" Enter
@@ -238,9 +259,10 @@ remember
 log "wake" "$WAKE_LINE"
 
 # --- 6. Let the gate mark the events as delivered ------------------------------
-# An ALERT delivered no events: a commit could confirm what an older run left pending.
-[ "$ALERT" = "0" ] || exit 1
+# An ALERT alone delivered no events: a commit could confirm what an older run left pending.
+[ "$EVENTS" = "1" ] || exit "$FAIL_RC"
 if ! "$CHECK" --commit >/dev/null 2>&1; then
   log "error-commit" "$CHECK --commit"
   exit 1
 fi
+exit "$FAIL_RC"

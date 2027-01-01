@@ -28,6 +28,7 @@ case "$*" in
   *display-message*) cat "$FAKE_DIR/pane_cmd" ;;
   *capture-pane*) cat "$FAKE_DIR/screen" ;;
   *load-buffer*) cat > "$FAKE_DIR/pasted" ;;
+  *paste-buffer*) if [ -f "$FAKE_DIR/dialog_on_paste" ]; then mv "$FAKE_DIR/dialog_on_paste" "$FAKE_DIR/screen"; fi ;;
 esac
 """
 
@@ -175,7 +176,10 @@ class BrokenGateTest(Base):
         self.gate.write_text('''#!/usr/bin/env bash
 set -euo pipefail
 if [ "${1:-}" = "--commit" ]; then touch "$FAKE_DIR/committed"; exit 0; fi
-if [ -f "$FAKE_DIR/broken" ]; then echo "api down REPORT>>>" >&2; exit 3; fi
+if [ -f "$FAKE_DIR/broken" ]; then
+  if [ -f "$FAKE_DIR/events" ]; then cat "$FAKE_DIR/events"; fi
+  echo "api down token=abc123" >&2; exit 3
+fi
 echo quiet
 ''')
         self.gate.chmod(0o755)
@@ -189,7 +193,9 @@ echo quiet
         self.assertEqual((second.returncode, self.enters()), (1, 1), second.stdout + second.stderr)
         pasted = self.pasted() or ""
         self.assertIn("WAKE: ALERT gate t is broken", pasted)
-        self.assertIn("api down", pasted)
+        self.assertIn("failed runs in a row: 2, last exit code: 3", pasted)
+        self.assertNotIn("api down", pasted, "an alert carries no raw output of the check")
+        self.assertNotIn("abc123", (self.state / "event-wake.log").read_text())
         self.assertEqual(pasted.count("REPORT>>>"), 1)
         self.assertFalse((self.dir / "committed").exists(), "an alert must not confirm older events")
         self.wake(self.gate)
@@ -213,6 +219,36 @@ echo quiet
         (self.dir / "pane_cmd").write_text("claude\n")
         self.wake(self.gate)
         self.assertEqual(self.enters(), 1)
+
+    def test_failed_run_with_a_wake_line_counts_and_still_delivers(self) -> None:
+        events = self.dir / "events"
+        events.write_text("WAKE: storage is full\n")
+        first = self.wake(self.gate)
+        self.assertEqual((first.returncode, self.enters()), (1, 1), first.stdout + first.stderr)
+        self.assertNotIn("ALERT", self.pasted() or "")
+        self.assertTrue((self.dir / "committed").exists(), "delivered events are confirmed")
+        second = self.wake(self.gate)
+        pasted = self.pasted() or ""
+        self.assertEqual((second.returncode, self.enters()), (1, 2), second.stdout + second.stderr)
+        self.assertIn("WAKE: storage is full", pasted)
+        self.assertIn("WAKE: ALERT gate t is broken", pasted)
+        self.assertNotIn("api down", pasted.split("WAKE: ALERT")[1])
+        self.assertIn("skip-repeat", self.wake(self.gate).stdout, "the alert must not unmute the events")
+
+        events.unlink()
+        self.assertEqual(self.wake(self.gate).returncode, 1)
+        self.assertEqual(self.enters(), 2, "one alert a day")
+
+    def test_unsubmitted_alert_does_not_start_the_daily_timer(self) -> None:
+        self.wake(self.gate)
+        (self.dir / "dialog_on_paste").write_text("Do you want to proceed?\n")
+        self.assertIn("paste-not-submitted", self.wake(self.gate).stdout)
+        self.assertEqual(self.enters(), 0)
+        self.assertFalse((self.state / "event-wake-t.alerted").exists())
+        (self.dir / "screen").write_text("> \n")
+        self.wake(self.gate)
+        self.assertEqual(self.enters(), 1)
+        self.assertTrue((self.state / "event-wake-t.alerted").exists())
 
 
 class OpsWatchTest(Base):
@@ -282,8 +318,11 @@ class OpsWatchTest(Base):
                 state = self.dir / f"state{answers.index(answer)}"
                 result = self.wake(OPS, STATE_DIR=str(state))
                 self.assertEqual(result.returncode, 1)
-                self.assertIn("invalid model answer", result.stdout)
+                self.assertIn("error-check | rc=1", result.stdout)
                 self.assertEqual(len((state / "ops-watch/cost.log").read_text().splitlines()), 1)
+                # the reason is printed by the check itself, event-wake does not copy it into its log
+                direct = self.run_cmd(OPS, STATE_DIR=str(self.dir / f"direct{answers.index(answer)}"))
+                self.assertIn("invalid model answer", direct.stdout)
         self.assertEqual(self.calls(), "")
 
     def test_repeated_invalid_answer_stops_paying_and_alerts(self) -> None:
