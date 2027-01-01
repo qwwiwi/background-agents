@@ -89,7 +89,8 @@ class WakeSignatureTest(Base):
         check = self.script("check", '[ "${1:-}" = "--commit" ] && exit 0\necho "WAKE: same"\ncat "$FAKE_DIR/items"\n')
         prompt = self.write("prompt.txt", "go")
         env = {"TMUX_BIN": str(tmux)}
-        for first, second in (("RED a: x", "RED b: x"), ("NEW 1", "NEW 2"), ('{"id":"1"}', '{"id":"2"}')):
+        for first, second in (("RED a: x", "RED b: x"), ("NEW 1", "NEW 2"), ('{"id":"1"}', '{"id":"2"}'),
+                              ("WAKE: other a", "WAKE: other b")):
             with self.subTest(item=first):
                 self.write("items", first + "\n")
                 self.assertIn(" wake ", self.ok("bash", WAKE, "s", check, prompt, **env))
@@ -190,6 +191,45 @@ esac
         self.assertIn("### DM client_a", digest)
         self.assertNotIn("Old", digest)
 
+    def test_calendar_covers_two_weeks_but_dms_only_for_the_next_48h(self) -> None:
+        events = {"items": [{"summary": f"Call @{user}", "start": {"dateTime": f"{day}T15:00:00+03:00"},
+                             "end": {"dateTime": f"{day}T16:00:00+03:00"}}
+                            for user, day in (("client_a", "2026-01-13"), ("client_b", "2026-01-17"))]}
+        calendar = self.script("calendar", 'echo "$2" > "$FAKE_DIR/calendar.to"\n'
+                               f"cat <<'EOF'\n{json.dumps(events)}\nEOF\n")
+        dm = self.script("dm", 'echo "$1" >> "$FAKE_DIR/dm.calls"\necho "11.01 20:00 | Anna | ок"\n')
+        self.ok(OPS, OPS_WATCH_CALENDAR_CMD=str(calendar), OPS_WATCH_DM_CMD=str(dm))
+        self.assertEqual((self.dir / "calendar.to").read_text().strip(), "2026-01-26T12:00:00+03:00")
+        self.assertIn("Call @client_b", (self.dir / "digest.txt").read_text())
+        self.assertEqual((self.dir / "dm.calls").read_text().split(), ["client_a"])
+
+    def digest_with(self, calendar_body: str) -> str:
+        calendar = self.script("calendar", calendar_body)
+        self.ok(OPS, OPS_WATCH_CALENDAR_CMD=str(calendar))
+        return (self.dir / "digest.txt").read_text()
+
+    def test_digest_states_the_exact_calendar_window(self) -> None:
+        window = "window: 2026-01-12T12:00:00+03:00 .. 2026-01-26T12:00:00+03:00"
+        self.assertIn(f"{window} | fully loaded", self.digest_with("echo '{\"items\": []}'\n"))
+        cut = self.digest_with("echo '{\"items\": [], \"nextPageToken\": \"x\"}'\n")
+        self.assertIn(f"{window} | TRUNCATED", cut)
+        for body in ("exit 1\n", "echo '{\"error\": \"denied\"}'\n"):
+            with self.subTest(body=body):
+                self.assertIn(f"{window} | NOT LOADED", self.digest_with(body))
+
+    def test_calendar_cut_by_the_digest_limit_is_marked_truncated(self) -> None:
+        events = {"items": [{"summary": f"Call {n} " + "x" * 150, "description": "y" * 400,
+                             "start": {"dateTime": "2026-01-13T15:00:00+03:00"},
+                             "end": {"dateTime": "2026-01-13T16:00:00+03:00"}} for n in range(60)]}
+        digest = self.digest_with(f"cat <<'EOF'\n{json.dumps(events)}\nEOF\n")
+        self.assertIn("[digest truncated]", digest)
+        self.assertIn("| TRUNCATED", digest)
+        self.assertNotIn("fully loaded", digest)
+
+    def test_moving_window_does_not_pay_for_the_model_again(self) -> None:
+        self.ok(OPS)
+        self.assertIn("LLM skipped", self.ok(OPS, OPS_WATCH_NOW="2026-01-12T13:00:00+03:00"))
+
     def test_quiet_hours_and_dry_run_make_no_call(self) -> None:
         self.assertIn("quiet hours", self.ok(OPS, OPS_WATCH_NOW="2026-01-12T03:00:00+03:00"))
         out = self.ok(OPS, DRY_RUN="1", OPS_WATCH_FAKE_LLM="", OPENROUTER_MODEL="a/b",
@@ -247,6 +287,92 @@ done < "$FAKE_DIR/source"
         self.assertEqual(self.run_cmd(ITEMS).returncode, 1)
         self.assertEqual((self.state / "new-items/seen.json").read_text(), before)
 
+    def storage(self) -> dict[str, str]:
+        """Storage command that reports the percent written into the "percent" file."""
+        storage = self.script("storage", 'printf \'{"used_gb": 7, "total_gb": 10, "percent": %s}\\n\' '
+                                         '"$(cat "$FAKE_DIR/percent")"\n')
+        self.write("percent", "65")
+        return {"NEW_ITEMS_STORAGE_CMD": str(storage)}
+
+    def age(self, hours: int) -> None:
+        stamp = self.state / "new-items/storage-wake.ts"
+        fields = stamp.read_text().split()
+        stamp.write_text(" ".join([str(int(time.time()) - hours * 3600), *fields[1:]]) + "\n")
+
+    def wakes(self, env: dict[str, str]) -> bool:
+        woke = "WAKE:" in self.ok(ITEMS, **env)
+        if woke:
+            self.ok(ITEMS, "--commit")
+        return woke
+
+    def test_storage_commit_does_not_confirm_a_partial_list_of_a_failed_source(self) -> None:
+        env = self.storage()
+        self.ok(ITEMS)
+        self.ok(ITEMS, "--commit")
+        before = (self.state / "new-items/seen.json").read_text()
+        cmd = self.script("partial", 'echo rec-partial >> "$2"\nexit 3\n')
+        result = self.run_cmd(ITEMS, NEW_ITEMS_CMD=str(cmd), **env)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("WAKE: new-items: storage", result.stdout)
+        self.ok(ITEMS, "--commit")
+        self.assertEqual((self.state / "new-items/seen.json").read_text(), before)
+        self.assertTrue((self.state / "new-items/storage-wake.ts").exists())
+
+    def test_items_of_a_failed_source_are_announced_but_the_run_fails(self) -> None:
+        cmd = self.script("partial", 'echo rec-2 >> "$2"\necho \'{"id": "rec-2"}\'\nexit 3\n')
+        result = self.run_cmd(ITEMS, NEW_ITEMS_CMD=str(cmd))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("WAKE: new-items: 1 new item(s)", result.stdout)
+        self.ok(ITEMS, "--commit")
+        self.assertFalse((self.state / "new-items/seen.json").exists())
+
+    def test_storage_signal_survives_a_long_list_of_items(self) -> None:
+        env = self.storage()
+        self.write("source", "".join(f"rec-{n}\n" for n in range(200)))
+        tmux = self.script("tmux", 'case "$*" in *display-message*) echo claude ;; '
+                                   '*load-buffer*) cat > "$FAKE_DIR/pasted" ;; esac\n')
+        prompt = self.write("prompt.txt", "go")
+        self.ok("bash", WAKE, "n", ITEMS, prompt, TMUX_BIN=str(tmux), **env)
+        pasted = (self.dir / "pasted").read_text(encoding="utf-8")
+        self.assertIn("WAKE: new-items: storage 65.0%", pasted)
+        self.assertIn("WAKE: new-items: 200 new item(s)", pasted)
+        self.assertTrue((self.state / "new-items/storage-wake.ts").exists())
+
+    def test_escalation_happens_once_per_open_question(self) -> None:
+        self.write("source", "")
+        env = self.storage()
+        self.assertTrue(self.wakes(env))
+        self.ok(JOURNAL, "asked_owner", "storage 2026-01-12")
+        self.write("percent", "72")
+        self.assertIn("WAKE:", self.ok(ITEMS, **env))
+        self.assertTrue(self.wakes(env), "a skipped escalation is retried")
+        self.write("percent", "65")
+        self.age(73)
+        self.assertTrue(self.wakes(env), "the usual reminder")
+        self.write("percent", "72")
+        self.assertFalse(self.wakes(env), "70% was already announced for this question")
+
+        self.ok(JOURNAL, "storage_cleaned", "storage 2026-01-13")
+        self.write("percent", "65")
+        self.age(7)
+        self.assertTrue(self.wakes(env))
+        self.ok(JOURNAL, "asked_owner", "storage 2026-01-14")
+        self.write("percent", "72")
+        self.assertTrue(self.wakes(env), "a new question escalates again")
+
+    def test_only_cleanup_closes_the_storage_question(self) -> None:
+        self.write("source", "")
+        env = self.storage()
+        self.assertTrue(self.wakes(env))
+        self.ok(JOURNAL, "asked_owner", "storage-migration 2026-01-12")
+        self.age(7)
+        self.assertTrue(self.wakes(env), "another subject does not open the storage question")
+        self.ok(JOURNAL, "asked_owner", "storage 2026-01-12")
+        self.ok(JOURNAL, "backup_done", "storage 2026-01-12")
+        self.ok(JOURNAL, "storage_cleaned", "storage-migration 2026-01-12")
+        self.age(71)
+        self.assertFalse(self.wakes(env), "a backup is not a cleanup: the question stays open")
+
     def test_storage_wake_repeats_only_after_interval(self) -> None:
         storage = self.script("storage", 'echo \'{"used_gb": 7, "total_gb": 10, "percent": 70}\'\n')
         self.write("source", "")
@@ -254,6 +380,39 @@ done < "$FAKE_DIR/source"
         self.assertIn("storage 70.0%", self.ok(ITEMS, **env))
         self.ok(ITEMS, "--commit")
         self.assertNotIn("WAKE:", self.ok(ITEMS, **env))
+
+    def test_asked_owner_is_reminded_after_72h_and_once_at_70_percent(self) -> None:
+        self.write("source", "")
+        storage = self.script("storage", 'printf \'{"used_gb": 7, "total_gb": 10, "percent": %s}\\n\' '
+                                         '"$(cat "$FAKE_DIR/percent")"\n')
+        env = {"NEW_ITEMS_STORAGE_CMD": str(storage)}
+        stamp = self.state / "new-items/storage-wake.ts"
+
+        def age(hours: int) -> None:
+            fields = stamp.read_text().split()
+            stamp.write_text(" ".join([str(int(time.time()) - hours * 3600), *fields[1:]]) + "\n")
+
+        def wakes() -> bool:
+            woke = "WAKE:" in self.ok(ITEMS, **env)
+            if woke:
+                self.ok(ITEMS, "--commit")
+            return woke
+
+        self.write("percent", "65")
+        self.assertTrue(wakes())
+        self.ok(JOURNAL, "asked_owner", "storage 2026-01-12")
+        age(71)
+        self.assertFalse(wakes(), "the question is open: no reminder before 72h")
+        age(73)
+        self.assertTrue(wakes())
+        self.write("percent", "72")
+        self.assertTrue(wakes(), "first crossing of 70% is announced at once")
+        self.assertFalse(wakes())
+        age(71)
+        self.assertFalse(wakes())
+        self.ok(JOURNAL, "storage_cleaned", "storage 2026-01-16")
+        age(7)
+        self.assertTrue(wakes(), "the question is closed: back to the usual interval")
 
     def test_journal_rejects_unknown_event(self) -> None:
         self.assertEqual(self.run_cmd(JOURNAL, "did_stuff", "x").returncode, 2)
@@ -518,6 +677,17 @@ esac
         self.write("bad", "")
         self.assertNotEqual(self.run_cmd(BACKUP).returncode, 0)
         self.assertEqual(len(self.left()), 3)
+
+
+class ReadmeTest(unittest.TestCase):
+    def test_switched_off_jobs_are_marked_in_the_table(self) -> None:
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        for script in (ROTATE, REFLECT, DIGEST):
+            name = script.relative_to(ROOT).as_posix()
+            with self.subTest(script=name):
+                rows = [line for line in readme.splitlines() if line.startswith(f"| `{name}`")]
+                self.assertEqual(len(rows), 1)
+                self.assertIn("мы отключили", rows[0])
 
 
 class ScheduleTest(unittest.TestCase):

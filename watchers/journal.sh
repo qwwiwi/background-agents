@@ -12,7 +12,7 @@ set -euo pipefail
 . "$(cd "$(dirname "$0")" && pwd)/../lib/config.sh"
 
 J="${JOURNAL_FILE:-$STATE_DIR/journal.jsonl}"
-ALLOWED="${JOURNAL_EVENTS:-item_found wake job_started notified job_done client_sent published backup_done done_green done_red done_red_transient asked_owner deferred note error}"
+ALLOWED="${JOURNAL_EVENTS:-item_found wake job_started notified job_done client_sent published backup_done done_green done_red done_red_transient asked_owner deferred storage_cleaned note error}"
 
 EVENT="${1:?event}"
 SUBJECT="${2:?subject}"

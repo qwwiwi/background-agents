@@ -5,8 +5,8 @@
 # wake/prompts/personal-ops-watch.txt. Needs python 3.9+ with time zone data.
 #
 # Pipeline (one run):
-#   1. fetch client chats, the calendar for the next 48h and the owner's DMs with people named in
-#      calendar events (each source is your own command, see the contract below);
+#   1. fetch client chats, the calendar for the next 14 days and the owner's DMs with people named
+#      in calendar events of the next 48h (each source is your own command, see the contract below);
 #   2. build a compact digest (secret-looking strings removed);
 #   3. change gate: digest sha256 unchanged and last LLM run < 6h ago -> no LLM call;
 #   4. otherwise ask an LLM judge (OpenRouter) for slipping calls/answers/promises as JSON;
@@ -17,7 +17,8 @@
 # Source commands (absolute paths, executable):
 #   OPS_WATCH_CHATS_CMD list               -> "<chat_id> | active | <title>" per line
 #   OPS_WATCH_CHATS_CMD read <chat_id> <n> -> last n messages, "DD.MM HH:MI | <author> | <text>"
-#   OPS_WATCH_CALENDAR_CMD <from> <to>     -> Google Calendar events.list JSON {"items": [...]}
+#   OPS_WATCH_CALENDAR_CMD <from> <to>     -> Google Calendar events.list JSON {"items": [...]};
+#                                             add "nextPageToken" when the list is not complete
 #                                             (unset: the "gws" CLI is used when it is installed)
 #   OPS_WATCH_DM_CMD <username|id> <n>     -> same line format as "read"; non-zero exit = no such DM
 # A calendar description may carry "Чат: «title» (<chat_id>)" and "tg <user id>" to link
@@ -148,6 +149,8 @@ class Sources:
     events: list[Event] = field(default_factory=list)
     dms: list[tuple[str, list[str]]] = field(default_factory=list)          # key, lines
     info: list[str] = field(default_factory=list)
+    window: str = ""                 # "<timeMin> .. <timeMax>" of the calendar request
+    calendar_truncated: bool = False
     chats_ok: bool = False
     calendar_ok: bool = False
     dms_ok: bool = False
@@ -217,12 +220,21 @@ def fetch_chat(chat_id: str, n: int) -> str:
     return run_cmd([source_cmd("OPS_WATCH_CHATS_CMD"), "read", chat_id, str(n)], 30)
 
 
+# With a 48h window, calls agreed for next week look "missing in the calendar".
+CALENDAR_DAYS = 14
+
+
+def calendar_window(now: datetime) -> tuple[str, str]:
+    """Exact timeMin and timeMax of the calendar request."""
+    return (now.isoformat(timespec="seconds"),
+            (now + timedelta(days=CALENDAR_DAYS)).isoformat(timespec="seconds"))
+
+
 def fetch_calendar(now: datetime) -> str:
     fx = fixtures_dir()
     if fx:
         return (fx / "calendar.json").read_text()
-    time_min = now.isoformat(timespec="seconds")
-    time_max = (now + timedelta(hours=48)).isoformat(timespec="seconds")
+    time_min, time_max = calendar_window(now)
     command = env("OPS_WATCH_CALENDAR_CMD")
     if command:
         return run_cmd([command, time_min, time_max], 60)
@@ -296,10 +308,12 @@ def _event_time(node: dict) -> tuple[datetime, bool]:
 
 
 def parse_calendar(raw: str, now: datetime) -> list[Event]:
-    """Events overlapping [now, now+48h] in OPS_WATCH_TZ."""
+    """Events overlapping [now, now+CALENDAR_DAYS] in OPS_WATCH_TZ."""
     data = json.loads(raw)
-    items = data.get("items", []) if isinstance(data, dict) else []
-    horizon = now + timedelta(hours=48)
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):  # e.g. an error reply: not the same as an empty calendar
+        raise ValueError("no items list")
+    horizon = now + timedelta(days=CALENDAR_DAYS)
     events = []
     for it in items:
         if not isinstance(it, dict) or it.get("status") == "cancelled":
@@ -338,6 +352,11 @@ def parse_calendar(raw: str, now: datetime) -> list[Event]:
 
 # --- 3. Fetch all + digest --------------------------------------------------------------------
 
+def mark_truncated(src: Sources) -> None:
+    src.calendar_truncated = True
+    src.info.append("info: calendar truncated, not every event is listed")
+
+
 def collect(now: datetime, n_msgs: int) -> Sources:
     src = Sources()
     t0 = time.monotonic()
@@ -365,16 +384,20 @@ def collect(now: datetime, n_msgs: int) -> Sources:
     if chats and failed == len(chats):
         src.chats_ok = False
 
+    src.window = " .. ".join(calendar_window(now))
     try:
-        src.events = parse_calendar(fetch_calendar(now), now)
+        raw_calendar = fetch_calendar(now)
+        src.events = parse_calendar(raw_calendar, now)
         src.calendar_ok = True
+        if json.loads(raw_calendar).get("nextPageToken"):
+            mark_truncated(src)
     except Exception as exc:  # noqa: BLE001
         src.info.append(f"info: calendar unavailable ({type(exc).__name__})")
 
     tried_people = 0
     for ev in src.events:
         people = ev.usernames + ev.tg_ids
-        if not people:
+        if not people or ev.start > now + timedelta(hours=48):
             continue
         tried_people += 1
         for key in people:  # username first, tg id as fallback
@@ -392,7 +415,9 @@ def collect(now: datetime, n_msgs: int) -> Sources:
 
 
 def render_digest(src: Sources) -> str:
-    parts = [f"## Calendar (next 48h, {TZ_NAME})"]
+    loaded = ("NOT LOADED" if not src.calendar_ok else
+              "TRUNCATED, not every event is listed" if src.calendar_truncated else "fully loaded")
+    parts = [f"## Calendar (next {CALENDAR_DAYS} days, {TZ_NAME})", f"window: {src.window} | {loaded}"]
     if not src.calendar_ok:
         parts.append("(calendar unavailable)")
     for ev in src.events:
@@ -434,6 +459,10 @@ def build_digest(now: datetime) -> tuple[Sources, str]:
         src.dms = [(k, lines[-n:]) for k, lines in src.dms]
         digest = render_digest(src)
     if len(digest) > DIGEST_MAX_CHARS:
+        cut_calendar = digest.find("\n## Client chats") > DIGEST_MAX_CHARS
+        if cut_calendar and src.calendar_ok and not src.calendar_truncated:
+            mark_truncated(src)
+            digest = render_digest(src)
         digest = digest[:DIGEST_MAX_CHARS] + "\n[digest truncated]\n"
     return src, digest
 
@@ -444,7 +473,7 @@ REPLY_LANG = env("OPS_WATCH_LANG", "Russian")
 SYSTEM_PROMPT = f"""You are an operations watchdog for {OWNER}, who works with clients: calls, chats, promises.
 You get a data block with the owner's calendar, client chats and DMs. Find ONLY things that are slipping right now:
 1. call in the calendar within 24h, but the client never confirmed it or did not answer the confirmation question;
-2. call agreed in a chat (time named + client said yes/ok) but missing in the calendar, or the calendar time differs;
+2. call agreed in a chat (time named + client said yes/ok) but missing in the calendar, or the calendar time differs. Report a call as missing only when the "window:" line of the Calendar block says "fully loaded" and the call time is inside that window; if it says TRUNCATED or NOT LOADED, or the time is outside the window, never report a call as missing;
 3. conflicting times between chat/DM and calendar (also check events whose timeZone is not {TZ_NAME});
 4. client wrote a question or request and the team (the owner or "team" authors) has not answered for 30+ minutes (do not count {QUIET_FROM:02d}:00-{QUIET_TO:02d}:00 {TZ_NAME});
 5. promise by the owner or a team member with a date that has passed or is today and not yet kept ("I will get back on Friday", "will send it tomorrow");
@@ -625,7 +654,8 @@ def main() -> int:
     dump = os.environ.get("OPS_WATCH_DUMP_DIGEST")
     if dump:
         Path(dump).write_text(digest)
-    sha = hashlib.sha256(digest.encode()).hexdigest()
+    # the window moves with every run: left in the hash it would call the model each time
+    sha = hashlib.sha256(digest.replace(src.window, "", 1).encode()).hexdigest()
     print(f"digest: {len(src.chats)} chats, {len(src.events)} events, {len(src.dms)} DMs,"
           f" {len(digest)} chars, sha {sha[:12]}")
     fresh = sha == old.get("digest_sha") and ts - float(old.get("last_llm_ts", 0)) < LLM_MAX_AGE_S
