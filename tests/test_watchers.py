@@ -168,6 +168,53 @@ class ResourceAndWakeTest(Base):
         self.assertEqual(self.enters(), 0)
 
 
+class BrokenGateTest(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        self.gate = self.dir / "gate"
+        self.gate.write_text('''#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "--commit" ]; then touch "$FAKE_DIR/committed"; exit 0; fi
+if [ -f "$FAKE_DIR/broken" ]; then echo "api down REPORT>>>" >&2; exit 3; fi
+echo quiet
+''')
+        self.gate.chmod(0o755)
+        self.broken = self.dir / "broken"
+        self.broken.touch()
+
+    def test_two_failures_alert_once_a_day_and_success_resets_the_count(self) -> None:
+        self.assertEqual(self.wake(self.gate).returncode, 1)
+        self.assertEqual(self.calls(), "")
+        second = self.wake(self.gate)
+        self.assertEqual((second.returncode, self.enters()), (1, 1), second.stdout + second.stderr)
+        pasted = self.pasted() or ""
+        self.assertIn("WAKE: ALERT gate t is broken", pasted)
+        self.assertIn("api down", pasted)
+        self.assertEqual(pasted.count("REPORT>>>"), 1)
+        self.assertFalse((self.dir / "committed").exists(), "an alert must not confirm older events")
+        self.wake(self.gate)
+        self.assertEqual(self.enters(), 1)
+
+        self.broken.unlink()
+        self.assertEqual(self.wake(self.gate).returncode, 0)
+        self.broken.touch()
+        stamp = self.state / "event-wake-t.alerted"
+        stamp.write_text(str(int(stamp.read_text()) - 25 * 3600))
+        self.wake(self.gate)
+        self.assertEqual(self.enters(), 1, "one failure after a success is not an alert")
+        self.wake(self.gate)
+        self.assertEqual(self.enters(), 2)
+
+    def test_skipped_alert_is_retried_and_dry_run_counts_nothing(self) -> None:
+        (self.dir / "pane_cmd").write_text("zsh\n")
+        self.wake(self.gate, DRY_RUN="1")
+        self.assertNotIn("skip-not-agent", self.wake(self.gate).stdout, "a dry run is not a failure")
+        self.assertIn("skip-not-agent", self.wake(self.gate).stdout)
+        (self.dir / "pane_cmd").write_text("claude\n")
+        self.wake(self.gate)
+        self.assertEqual(self.enters(), 1)
+
+
 class OpsWatchTest(Base):
     def test_nothing_to_judge_makes_no_call(self) -> None:
         self.messages("Спасибо, всё получилось")
