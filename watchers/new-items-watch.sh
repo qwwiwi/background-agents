@@ -14,6 +14,10 @@
 # The command works on a PENDING copy of the state. `--commit` (called by event-wake.sh only after
 # a real injection) promotes it, so a skipped wake is announced again on the next pass.
 # A storage wake repeats at most once per NEW_ITEMS_STORAGE_REPEAT_H hours after an injected wake.
+# While the cleanup question is open with the owner (journal.sh: asked_owner/deferred for a subject
+# "storage ...", no backup_done/storage_cleaned after it) it repeats once per
+# NEW_ITEMS_STORAGE_ASKED_REPEAT_H hours, plus one wake when usage first reaches
+# NEW_ITEMS_STORAGE_HIGH percent.
 # The command's stderr goes to $LOG_DIR/new-items-watch.log.
 set -euo pipefail
 
@@ -25,10 +29,13 @@ export STATE_DIR LOG_DIR
 DIR="$STATE_DIR/new-items"
 STATE="$DIR/seen.json"
 PENDING="$DIR/seen.pending.json"
-STORAGE_TS="$DIR/storage-wake.ts"            # epoch of the last INJECTED storage wake
-STORAGE_PENDING="$DIR/storage-wake.pending"  # epoch of the wake emitted this pass
+STORAGE_TS="$DIR/storage-wake.ts"            # "<epoch> <percent>" of the last INJECTED storage wake
+STORAGE_PENDING="$DIR/storage-wake.pending"  # the same for the wake emitted this pass
 STORAGE_THRESHOLD="${NEW_ITEMS_STORAGE_THRESHOLD:-60}"
 STORAGE_REPEAT_H="${NEW_ITEMS_STORAGE_REPEAT_H:-6}"
+STORAGE_ASKED_REPEAT_H="${NEW_ITEMS_STORAGE_ASKED_REPEAT_H:-72}"
+STORAGE_HIGH="${NEW_ITEMS_STORAGE_HIGH:-70}"
+JOURNAL="${JOURNAL_FILE:-$STATE_DIR/journal.jsonl}"   # the file journal.sh writes
 STORAGE_TIMEOUT_S="${NEW_ITEMS_STORAGE_TIMEOUT_S:-60}"
 LOG="$LOG_DIR/new-items-watch.log"
 
@@ -85,12 +92,38 @@ except Exception:
       read -r PCT USED TOTAL <<< "$PARSED"
       log "storage: ${PCT}% (${USED} of ${TOTAL} GB)"
       NOW="$(date +%s)"
-      LAST=0
-      if [ -f "$STORAGE_TS" ]; then LAST="$(cat "$STORAGE_TS" 2>/dev/null || echo 0)"; fi
+      LAST=0; LAST_PCT=0  # an old state file holds the epoch only
+      if [ -f "$STORAGE_TS" ]; then read -r LAST LAST_PCT < "$STORAGE_TS" || true; fi
       [[ "$LAST" =~ ^[0-9]+$ ]] || LAST=0
+      [[ "$LAST_PCT" =~ ^[0-9]+(\.[0-9]+)?$ ]] || LAST_PCT=0
+      REPEAT_H="$(python3 -I - "$JOURNAL" "$PCT" "$LAST_PCT" "$STORAGE_HIGH" "$STORAGE_REPEAT_H" "$STORAGE_ASKED_REPEAT_H" <<'PY'
+import json, sys
+path, pct, last_pct, high, repeat, asked_repeat = sys.argv[1:7]
+is_open = False
+try:
+    with open(path, encoding="utf-8") as f:
+        for raw in f:
+            try:
+                d = json.loads(raw)
+                subject, event = str(d.get("subject", "")), d.get("event")
+            except (ValueError, AttributeError):
+                continue
+            if subject.startswith("storage"):
+                if event in ("asked_owner", "deferred"):
+                    is_open = True
+                elif event in ("backup_done", "storage_cleaned"):
+                    is_open = False
+except OSError:
+    pass
+if not is_open:
+    print(repeat)
+else:
+    print(0 if float(pct) >= float(high) > float(last_pct) else asked_repeat)
+PY
+)" || REPEAT_H="$STORAGE_REPEAT_H"
       OVER="$(python3 -I -c 'import sys; print(1 if float(sys.argv[1]) >= float(sys.argv[2]) else 0)' "$PCT" "$STORAGE_THRESHOLD")"
-      if [ "$OVER" = "1" ] && [ $((NOW - LAST)) -ge $((STORAGE_REPEAT_H * 3600)) ]; then
-        echo "$NOW" > "$STORAGE_PENDING"
+      if [ "$OVER" = "1" ] && [ $((NOW - LAST)) -ge $((REPEAT_H * 3600)) ]; then
+        echo "$NOW $PCT" > "$STORAGE_PENDING"
         STORAGE_WAKE="WAKE: new-items: storage ${PCT}% (${USED} of ${TOTAL} GB), threshold ${STORAGE_THRESHOLD}% – propose what to clean to the owner"
       fi
     fi

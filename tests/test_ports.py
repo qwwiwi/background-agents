@@ -267,6 +267,39 @@ done < "$FAKE_DIR/source"
         self.ok(ITEMS, "--commit")
         self.assertNotIn("WAKE:", self.ok(ITEMS, **env))
 
+    def test_asked_owner_is_reminded_after_72h_and_once_at_70_percent(self) -> None:
+        self.write("source", "")
+        storage = self.script("storage", 'printf \'{"used_gb": 7, "total_gb": 10, "percent": %s}\\n\' '
+                                         '"$(cat "$FAKE_DIR/percent")"\n')
+        env = {"NEW_ITEMS_STORAGE_CMD": str(storage)}
+        stamp = self.state / "new-items/storage-wake.ts"
+
+        def age(hours: int) -> None:
+            fields = stamp.read_text().split()
+            stamp.write_text(" ".join([str(int(time.time()) - hours * 3600), *fields[1:]]) + "\n")
+
+        def wakes() -> bool:
+            woke = "WAKE:" in self.ok(ITEMS, **env)
+            if woke:
+                self.ok(ITEMS, "--commit")
+            return woke
+
+        self.write("percent", "65")
+        self.assertTrue(wakes())
+        self.ok(JOURNAL, "asked_owner", "storage 2026-01-12")
+        age(71)
+        self.assertFalse(wakes(), "the question is open: no reminder before 72h")
+        age(73)
+        self.assertTrue(wakes())
+        self.write("percent", "72")
+        self.assertTrue(wakes(), "first crossing of 70% is announced at once")
+        self.assertFalse(wakes())
+        age(71)
+        self.assertFalse(wakes())
+        self.ok(JOURNAL, "storage_cleaned", "storage 2026-01-16")
+        age(7)
+        self.assertTrue(wakes(), "the question is closed: back to the usual interval")
+
     def test_journal_rejects_unknown_event(self) -> None:
         self.assertEqual(self.run_cmd(JOURNAL, "did_stuff", "x").returncode, 2)
         self.ok(JOURNAL, "job_done", "x", "note")
