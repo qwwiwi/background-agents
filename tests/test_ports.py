@@ -203,6 +203,33 @@ esac
         self.assertIn("Call @client_b", (self.dir / "digest.txt").read_text())
         self.assertEqual((self.dir / "dm.calls").read_text().split(), ["client_a"])
 
+    def digest_with(self, calendar_body: str) -> str:
+        calendar = self.script("calendar", calendar_body)
+        self.ok(OPS, OPS_WATCH_CALENDAR_CMD=str(calendar))
+        return (self.dir / "digest.txt").read_text()
+
+    def test_digest_states_the_exact_calendar_window(self) -> None:
+        window = "window: 2026-01-12T12:00:00+03:00 .. 2026-01-26T12:00:00+03:00"
+        self.assertIn(f"{window} | fully loaded", self.digest_with("echo '{\"items\": []}'\n"))
+        cut = self.digest_with("echo '{\"items\": [], \"nextPageToken\": \"x\"}'\n")
+        self.assertIn(f"{window} | TRUNCATED", cut)
+        for body in ("exit 1\n", "echo '{\"error\": \"denied\"}'\n"):
+            with self.subTest(body=body):
+                self.assertIn(f"{window} | NOT LOADED", self.digest_with(body))
+
+    def test_calendar_cut_by_the_digest_limit_is_marked_truncated(self) -> None:
+        events = {"items": [{"summary": f"Call {n} " + "x" * 150, "description": "y" * 400,
+                             "start": {"dateTime": "2026-01-13T15:00:00+03:00"},
+                             "end": {"dateTime": "2026-01-13T16:00:00+03:00"}} for n in range(60)]}
+        digest = self.digest_with(f"cat <<'EOF'\n{json.dumps(events)}\nEOF\n")
+        self.assertIn("[digest truncated]", digest)
+        self.assertIn("| TRUNCATED", digest)
+        self.assertNotIn("fully loaded", digest)
+
+    def test_moving_window_does_not_pay_for_the_model_again(self) -> None:
+        self.ok(OPS)
+        self.assertIn("LLM skipped", self.ok(OPS, OPS_WATCH_NOW="2026-01-12T13:00:00+03:00"))
+
     def test_quiet_hours_and_dry_run_make_no_call(self) -> None:
         self.assertIn("quiet hours", self.ok(OPS, OPS_WATCH_NOW="2026-01-12T03:00:00+03:00"))
         out = self.ok(OPS, DRY_RUN="1", OPS_WATCH_FAKE_LLM="", OPENROUTER_MODEL="a/b",
