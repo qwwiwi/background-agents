@@ -89,7 +89,8 @@ class WakeSignatureTest(Base):
         check = self.script("check", '[ "${1:-}" = "--commit" ] && exit 0\necho "WAKE: same"\ncat "$FAKE_DIR/items"\n')
         prompt = self.write("prompt.txt", "go")
         env = {"TMUX_BIN": str(tmux)}
-        for first, second in (("RED a: x", "RED b: x"), ("NEW 1", "NEW 2"), ('{"id":"1"}', '{"id":"2"}')):
+        for first, second in (("RED a: x", "RED b: x"), ("NEW 1", "NEW 2"), ('{"id":"1"}', '{"id":"2"}'),
+                              ("WAKE: other a", "WAKE: other b")):
             with self.subTest(item=first):
                 self.write("items", first + "\n")
                 self.assertIn(" wake ", self.ok("bash", WAKE, "s", check, prompt, **env))
@@ -258,6 +259,92 @@ done < "$FAKE_DIR/source"
         self.write("broken", "")
         self.assertEqual(self.run_cmd(ITEMS).returncode, 1)
         self.assertEqual((self.state / "new-items/seen.json").read_text(), before)
+
+    def storage(self) -> dict[str, str]:
+        """Storage command that reports the percent written into the "percent" file."""
+        storage = self.script("storage", 'printf \'{"used_gb": 7, "total_gb": 10, "percent": %s}\\n\' '
+                                         '"$(cat "$FAKE_DIR/percent")"\n')
+        self.write("percent", "65")
+        return {"NEW_ITEMS_STORAGE_CMD": str(storage)}
+
+    def age(self, hours: int) -> None:
+        stamp = self.state / "new-items/storage-wake.ts"
+        fields = stamp.read_text().split()
+        stamp.write_text(" ".join([str(int(time.time()) - hours * 3600), *fields[1:]]) + "\n")
+
+    def wakes(self, env: dict[str, str]) -> bool:
+        woke = "WAKE:" in self.ok(ITEMS, **env)
+        if woke:
+            self.ok(ITEMS, "--commit")
+        return woke
+
+    def test_storage_commit_does_not_confirm_a_partial_list_of_a_failed_source(self) -> None:
+        env = self.storage()
+        self.ok(ITEMS)
+        self.ok(ITEMS, "--commit")
+        before = (self.state / "new-items/seen.json").read_text()
+        cmd = self.script("partial", 'echo rec-partial >> "$2"\nexit 3\n')
+        result = self.run_cmd(ITEMS, NEW_ITEMS_CMD=str(cmd), **env)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("WAKE: new-items: storage", result.stdout)
+        self.ok(ITEMS, "--commit")
+        self.assertEqual((self.state / "new-items/seen.json").read_text(), before)
+        self.assertTrue((self.state / "new-items/storage-wake.ts").exists())
+
+    def test_items_of_a_failed_source_are_announced_but_the_run_fails(self) -> None:
+        cmd = self.script("partial", 'echo rec-2 >> "$2"\necho \'{"id": "rec-2"}\'\nexit 3\n')
+        result = self.run_cmd(ITEMS, NEW_ITEMS_CMD=str(cmd))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("WAKE: new-items: 1 new item(s)", result.stdout)
+        self.ok(ITEMS, "--commit")
+        self.assertFalse((self.state / "new-items/seen.json").exists())
+
+    def test_storage_signal_survives_a_long_list_of_items(self) -> None:
+        env = self.storage()
+        self.write("source", "".join(f"rec-{n}\n" for n in range(200)))
+        tmux = self.script("tmux", 'case "$*" in *display-message*) echo claude ;; '
+                                   '*load-buffer*) cat > "$FAKE_DIR/pasted" ;; esac\n')
+        prompt = self.write("prompt.txt", "go")
+        self.ok("bash", WAKE, "n", ITEMS, prompt, TMUX_BIN=str(tmux), **env)
+        pasted = (self.dir / "pasted").read_text(encoding="utf-8")
+        self.assertIn("WAKE: new-items: storage 65.0%", pasted)
+        self.assertIn("WAKE: new-items: 200 new item(s)", pasted)
+        self.assertTrue((self.state / "new-items/storage-wake.ts").exists())
+
+    def test_escalation_happens_once_per_open_question(self) -> None:
+        self.write("source", "")
+        env = self.storage()
+        self.assertTrue(self.wakes(env))
+        self.ok(JOURNAL, "asked_owner", "storage 2026-01-12")
+        self.write("percent", "72")
+        self.assertIn("WAKE:", self.ok(ITEMS, **env))
+        self.assertTrue(self.wakes(env), "a skipped escalation is retried")
+        self.write("percent", "65")
+        self.age(73)
+        self.assertTrue(self.wakes(env), "the usual reminder")
+        self.write("percent", "72")
+        self.assertFalse(self.wakes(env), "70% was already announced for this question")
+
+        self.ok(JOURNAL, "storage_cleaned", "storage 2026-01-13")
+        self.write("percent", "65")
+        self.age(7)
+        self.assertTrue(self.wakes(env))
+        self.ok(JOURNAL, "asked_owner", "storage 2026-01-14")
+        self.write("percent", "72")
+        self.assertTrue(self.wakes(env), "a new question escalates again")
+
+    def test_only_cleanup_closes_the_storage_question(self) -> None:
+        self.write("source", "")
+        env = self.storage()
+        self.assertTrue(self.wakes(env))
+        self.ok(JOURNAL, "asked_owner", "storage-migration 2026-01-12")
+        self.age(7)
+        self.assertTrue(self.wakes(env), "another subject does not open the storage question")
+        self.ok(JOURNAL, "asked_owner", "storage 2026-01-12")
+        self.ok(JOURNAL, "backup_done", "storage 2026-01-12")
+        self.ok(JOURNAL, "storage_cleaned", "storage-migration 2026-01-12")
+        self.age(71)
+        self.assertFalse(self.wakes(env), "a backup is not a cleanup: the question stays open")
 
     def test_storage_wake_repeats_only_after_interval(self) -> None:
         storage = self.script("storage", 'echo \'{"used_gb": 7, "total_gb": 10, "percent": 70}\'\n')

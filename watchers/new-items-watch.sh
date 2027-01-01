@@ -7,16 +7,17 @@
 # Your commands (absolute paths, executable):
 #   NEW_ITEMS_CMD --state <file>   keeps the "seen" list in <file> and prints one JSON object per
 #                                  NEW item: {"id": "...", "dedup_key": "...", "action": "...",
-#                                  "kind": "..."}. Non-zero exit = the source could not be read.
+#                                  "kind": "..."}. Non-zero exit = the source could not be read:
+#                                  the "seen" list is dropped and this gate exits 1.
 #   NEW_ITEMS_STORAGE_CMD          optional: prints {"used_gb": 7.0, "total_gb": 10.0, "percent": 70.0}
 #                                  of the storage behind the source; >= threshold -> wake.
 #
 # The command works on a PENDING copy of the state. `--commit` (called by event-wake.sh only after
 # a real injection) promotes it, so a skipped wake is announced again on the next pass.
 # A storage wake repeats at most once per NEW_ITEMS_STORAGE_REPEAT_H hours after an injected wake.
-# While the cleanup question is open with the owner (journal.sh: asked_owner/deferred for a subject
-# "storage ...", no backup_done/storage_cleaned after it) it repeats once per
-# NEW_ITEMS_STORAGE_ASKED_REPEAT_H hours, plus one wake when usage first reaches
+# While the cleanup question is open with the owner (journal.sh: asked_owner/deferred for the subject
+# "storage YYYY-MM-DD", no storage_cleaned after it) it repeats once per
+# NEW_ITEMS_STORAGE_ASKED_REPEAT_H hours, plus one wake per question when usage first reaches
 # NEW_ITEMS_STORAGE_HIGH percent.
 # The command's stderr goes to $LOG_DIR/new-items-watch.log.
 set -euo pipefail
@@ -29,7 +30,8 @@ export STATE_DIR LOG_DIR
 DIR="$STATE_DIR/new-items"
 STATE="$DIR/seen.json"
 PENDING="$DIR/seen.pending.json"
-STORAGE_TS="$DIR/storage-wake.ts"            # "<epoch> <percent>" of the last INJECTED storage wake
+STORAGE_TS="$DIR/storage-wake.ts"            # "<epoch> <percent> <question>" of the last INJECTED storage wake;
+                                             # <question>: the open one already told about HIGH, or "-"
 STORAGE_PENDING="$DIR/storage-wake.pending"  # the same for the wake emitted this pass
 STORAGE_THRESHOLD="${NEW_ITEMS_STORAGE_THRESHOLD:-60}"
 STORAGE_REPEAT_H="${NEW_ITEMS_STORAGE_REPEAT_H:-6}"
@@ -59,6 +61,8 @@ RC=0
 ERRF="$(mktemp "${TMPDIR:-/tmp}/new-items-watch.XXXXXX")"
 trap 'rm -f "$ERRF"' EXIT
 OUT="$("$CMD" --state "$PENDING" 2>"$ERRF")" || RC=$?
+# a failed run may leave a partial "seen" list: a later --commit (storage wake) must not confirm it
+if [ "$RC" -ne 0 ]; then rm -f "$PENDING"; fi
 if [ -s "$ERRF" ]; then
   while IFS= read -r l; do log "watcher: $l"; done < <(head -n 50 "$ERRF")
 fi
@@ -92,38 +96,43 @@ except Exception:
       read -r PCT USED TOTAL <<< "$PARSED"
       log "storage: ${PCT}% (${USED} of ${TOTAL} GB)"
       NOW="$(date +%s)"
-      LAST=0; LAST_PCT=0  # an old state file holds the epoch only
-      if [ -f "$STORAGE_TS" ]; then read -r LAST LAST_PCT < "$STORAGE_TS" || true; fi
+      LAST=0; LAST_PCT=0; ESCALATED="-"  # an old state file holds the epoch (and percent) only
+      if [ -f "$STORAGE_TS" ]; then read -r LAST LAST_PCT ESCALATED < "$STORAGE_TS" || true; fi
       [[ "$LAST" =~ ^[0-9]+$ ]] || LAST=0
       [[ "$LAST_PCT" =~ ^[0-9]+(\.[0-9]+)?$ ]] || LAST_PCT=0
-      REPEAT_H="$(python3 -I - "$JOURNAL" "$PCT" "$LAST_PCT" "$STORAGE_HIGH" "$STORAGE_REPEAT_H" "$STORAGE_ASKED_REPEAT_H" <<'PY'
-import json, sys
-path, pct, last_pct, high, repeat, asked_repeat = sys.argv[1:7]
-is_open = False
+      ANSWER="$(python3 -I - "$JOURNAL" "$PCT" "$LAST_PCT" "${ESCALATED:--}" "$STORAGE_HIGH" "$STORAGE_REPEAT_H" "$STORAGE_ASKED_REPEAT_H" <<'PY'
+import json, re, sys
+path, pct, last_pct, escalated, high, repeat, asked_repeat = sys.argv[1:8]
+question = ""  # id of the open cleanup question: its first asked_owner/deferred line
 try:
     with open(path, encoding="utf-8") as f:
-        for raw in f:
+        for number, raw in enumerate(f):
             try:
                 d = json.loads(raw)
                 subject, event = str(d.get("subject", "")), d.get("event")
             except (ValueError, AttributeError):
                 continue
-            if subject.startswith("storage"):
-                if event in ("asked_owner", "deferred"):
-                    is_open = True
-                elif event in ("backup_done", "storage_cleaned"):
-                    is_open = False
+            if not re.fullmatch(r"storage \d{4}-\d{2}-\d{2}", subject):
+                continue
+            if event in ("asked_owner", "deferred"):
+                question = question or f"{number}:{d.get('ts', '')}".replace(" ", "_")
+            elif event == "storage_cleaned":
+                question = ""
 except OSError:
     pass
-if not is_open:
-    print(repeat)
+if not question:
+    print(repeat, "-")
 else:
-    print(0 if float(pct) >= float(high) > float(last_pct) else asked_repeat)
+    over = float(pct) >= float(high)
+    # the owner already got a wake at or above the high mark for this question
+    known = escalated == question or float(last_pct) >= float(high)
+    print(0 if over and not known else asked_repeat, question if over or known else "-")
 PY
-)" || REPEAT_H="$STORAGE_REPEAT_H"
+)" || ANSWER="$STORAGE_REPEAT_H -"
+      read -r REPEAT_H ESCALATED <<< "$ANSWER"
       OVER="$(python3 -I -c 'import sys; print(1 if float(sys.argv[1]) >= float(sys.argv[2]) else 0)' "$PCT" "$STORAGE_THRESHOLD")"
       if [ "$OVER" = "1" ] && [ $((NOW - LAST)) -ge $((REPEAT_H * 3600)) ]; then
-        echo "$NOW $PCT" > "$STORAGE_PENDING"
+        echo "$NOW $PCT $ESCALATED" > "$STORAGE_PENDING"
         STORAGE_WAKE="WAKE: new-items: storage ${PCT}% (${USED} of ${TOTAL} GB), threshold ${STORAGE_THRESHOLD}% – propose what to clean to the owner"
       fi
     fi
@@ -132,6 +141,8 @@ fi
 
 if [ -n "$NEW" ]; then
   echo "WAKE: new-items: $(printf '%s\n' "$NEW" | wc -l | tr -d ' ') new item(s), watcher rc=$RC"
+  # before the list: event-wake.sh cuts a long report, and --commit would start the storage timer
+  if [ -n "$STORAGE_WAKE" ]; then echo "$STORAGE_WAKE"; fi
   while read -r line; do
     FIELDS="$(printf '%s' "$line" | python3 -I -c '
 import json, sys
@@ -145,12 +156,12 @@ except Exception:
     "$HERE/journal.sh" item_found "$ITEM_ID" "$NOTE" || true
   done <<< "$NEW"
   printf '%s\n' "$NEW"
-  if [ -n "$STORAGE_WAKE" ]; then echo "$STORAGE_WAKE"; fi
 else
   # nothing to announce: promote state right away, but never from a failed run
-  if [ "$RC" -eq 0 ] && [ -f "$PENDING" ]; then mv "$PENDING" "$STATE"; fi
+  if [ -f "$PENDING" ]; then mv "$PENDING" "$STATE"; fi
   if [ -n "$STORAGE_WAKE" ]; then echo "$STORAGE_WAKE"; fi
   echo "quiet rc=$RC"
-  if [ "$RC" -ne 0 ]; then exit 1; fi
 fi
+# a failed source fails the run, also when it printed items
+if [ "$RC" -ne 0 ]; then exit 1; fi
 exit 0

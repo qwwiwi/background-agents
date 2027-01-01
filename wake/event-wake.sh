@@ -10,8 +10,8 @@
 #
 # Check-script contract:
 #   - prints a report; "WAKE: <stable reason>" means "wake the agent";
-#   - lines "ITEM ...", "RED ...", "NEW ...", "MISSED ...", JSON lines and lines with
-#     "dedup_key" describe separate events and are part of the repeat signature, so a changed
+#   - all "WAKE:" lines, lines "ITEM ...", "RED ...", "NEW ...", "MISSED ...", JSON lines and
+#     lines with "dedup_key" describe separate events and are part of the repeat signature, so a changed
 #     list of items is not muted as a repeat;
 #   - a non-zero exit is a failed run (logged, exit 1), with or without "WAKE:"; a "WAKE:" report
 #     of a failed run is still delivered. From the second failed run in a row on, the agent gets an
@@ -159,7 +159,7 @@ fi
 
 # --- 2. Repeat suppression -----------------------------------------------------
 # The signature covers the events only, so an ALERT added below does not unmute them.
-ITEMS="$(grep -E '^(ITEM|RED|NEW|MISSED) |^\{|"dedup_key"' <<<"$OUT" || true)"
+ITEMS="$(grep -E '^(WAKE:|(ITEM|RED|NEW|MISSED) )|^\{|"dedup_key"' <<<"$OUT" || true)"
 SIG="$(printf '%s\n%s' "$WAKE_LINE" "$ITEMS" | cksum | tr ' ' '-')"
 WINDOW=$((WAKE_REPEAT_MIN * 60))
 # an ALERT has its own daily limit above and takes the events with it
